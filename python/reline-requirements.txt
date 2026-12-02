@@ -1,0 +1,5 @@
+# Installed into MangaJaNaiCLI's app-local package folder only after the user opts in.
+# Bump the ReLine pin here when publishing an updated CLI runtime.
+
+reline==1.5.3
+torch==2.6.0+cu124

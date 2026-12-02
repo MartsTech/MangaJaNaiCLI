@@ -331,9 +331,9 @@ fn parse_flags(args: Vec<String>) -> Result<Flags, String> {
     Ok(f)
 }
 
-pub fn main() {
+pub fn main(allow_pth_models: bool) {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    let code = match dispatch(args) {
+    let code = match dispatch(args, allow_pth_models) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
@@ -343,7 +343,7 @@ pub fn main() {
     std::process::exit(code);
 }
 
-fn dispatch(mut args: Vec<String>) -> Result<i32, String> {
+fn dispatch(mut args: Vec<String>, allow_pth_models: bool) -> Result<i32, String> {
     let sub = args.first().filter(|a| matches!(a.as_str(), "init" | "devices" | "bench" | "setup" | "store") && !Path::new(a.as_str()).exists()).cloned();
     if sub.is_some() {
         args.remove(0);
@@ -381,9 +381,9 @@ fn dispatch(mut args: Vec<String>) -> Result<i32, String> {
         return Ok(gui_model_info(&flags, model));
     }
     if flags.settings.is_some() {
-        return Ok(gui_run(flags));
+        return Ok(gui_run(flags, allow_pth_models));
     }
-    upscale(flags)
+    upscale(flags, allow_pth_models)
 }
 
 // ---- the GUI's interface (unchanged behavior) ------------------------------------------------
@@ -432,15 +432,8 @@ fn gui_model_info(flags: &Flags, model: &Path) -> i32 {
 }
 
 /// `--settings appstate2.json`: the GUI's selected workflow, in the GUI's line protocol.
-fn gui_run(flags: Flags) -> i32 {
+fn gui_run(flags: Flags, allow_pth_models: bool) -> i32 {
     let path = flags.settings.clone().unwrap();
-    let device = match gui_device_id(&flags) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
     let state = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| settings::AppState::parse(&s)) {
         Ok(s) => s,
         Err(e) => {
@@ -481,6 +474,17 @@ fn gui_run(flags: Flags) -> i32 {
         distance: wf.distance(),
         lossless: wf.use_lossless_compression,
     };
+    if let Err(e) = prepare_pth_support(&job.chains, allow_pth_models) {
+        progress::error("model", &e);
+        return 1;
+    }
+    let device = match gui_device_id(&flags) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
 
     let start = Instant::now();
     let backend = flags.backend.unwrap_or(BackendChoice::Auto);
@@ -490,7 +494,7 @@ fn gui_run(flags: Flags) -> i32 {
     if flags.control_stdin {
         listen_for_pause(pause.clone());
     }
-    run::run(vec![input], output, job, vec![open], pause, flags.workers);
+    run::run(vec![input], output, job, vec![open], pause, flags.workers, allow_pth_models);
     progress::finish(start.elapsed());
     0
 }
@@ -644,6 +648,29 @@ struct Plan {
     models_dirs: Vec<PathBuf>,
     /// The model setting, for the run's heading.
     describe: String,
+}
+
+fn prepare_pth_support(chains: &[Chain], allow_pth_models: bool) -> Result<(), String> {
+    prepare_pth_support_with(chains, allow_pth_models, crate::reline::ensure_for_cli)
+}
+
+fn prepare_pth_support_with(
+    chains: &[Chain],
+    allow_pth_models: bool,
+    ensure_reline: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let has_pth = chains.iter().any(|chain| {
+        Path::new(chain.model_file_path.trim())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pth"))
+    });
+    if !has_pth {
+        return Ok(());
+    }
+    if !allow_pth_models {
+        return Err(".pth files are not supported by the MangaJaNai GUI backend; use the standalone mangajanai CLI.".into());
+    }
+    ensure_reline()
 }
 
 /// Layer the settings: built-in defaults < an imported workflow < the settings file < flags.
@@ -895,8 +922,9 @@ fn check_store(aji_dir: &Path) -> Result<(), String> {
     crate::store::check_runtime(aji_dir, &crate::store::root()?)
 }
 
-fn upscale(flags: Flags) -> Result<i32, String> {
+fn upscale(flags: Flags, allow_pth_models: bool) -> Result<i32, String> {
     let plan = resolve(&flags)?;
+    prepare_pth_support(&plan.job.chains, allow_pth_models)?;
     check_store(&plan.aji_dir)?;
     if flags.aji_dir.is_none() && !ensure_runtime(&plan.aji_dir)? {
         return Ok(1);
@@ -924,7 +952,7 @@ fn upscale(flags: Flags) -> Result<i32, String> {
     if flags.control_stdin {
         listen_for_pause(pause.clone());
     }
-    run::run(plan.inputs, plan.output, plan.job, openers, pause, plan.workers);
+    run::run(plan.inputs, plan.output, plan.job, openers, pause, plan.workers, allow_pth_models);
     let failed = progress::finish(start.elapsed());
     Ok(if failed > 0 { 1 } else { 0 })
 }
@@ -1071,6 +1099,7 @@ mod tests {
         assert_eq!(f.inputs, [PathBuf::from("x.png")]);
         assert_eq!(f.target, Some(Target::Scale(4.0)));
         assert_eq!(f.models_dirs, [PathBuf::from("m")]);
+        assert!(parse_flags(vec!["--enable-pth".into()]).is_err());
         assert!(parse_flags(vec!["--bogus".into()]).is_err());
         assert!(parse_flags(vec!["--lossless=yes".into()]).is_err(), "a switch takes no value");
         assert_eq!(flags(&["--distance", "0.5"]).distance, Some(0.5));
@@ -1078,6 +1107,37 @@ mod tests {
         for bad in ["26", "-1", "NaN", "fine"] {
             assert!(parse_flags(vec!["--distance".into(), bad.into()]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn pth_preflight_rejects_gui_backend_without_loading_runtime() {
+        let chain = single_model_chain("model.pth".into());
+        let error = prepare_pth_support_with(&[chain], false, || {
+            panic!("must reject GUI .pth models before preparing ReLine")
+        })
+        .unwrap_err();
+        assert!(error.contains("GUI backend"));
+    }
+
+    #[test]
+    fn pth_preflight_prepares_reline_automatically_once_a_pth_model_is_selected() {
+        let chain = single_model_chain("model.pth".into());
+        let mut prepared = false;
+        prepare_pth_support_with(&[chain], true, || {
+            prepared = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(prepared);
+    }
+
+    #[test]
+    fn onnx_runs_do_not_prepare_reline() {
+        let chain = single_model_chain("model.onnx".into());
+        prepare_pth_support_with(&[chain], true, || {
+            panic!("ONNX runs must not prepare ReLine")
+        })
+        .unwrap();
     }
 
     #[test]

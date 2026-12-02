@@ -11,6 +11,7 @@ pub mod encode;
 pub mod levels;
 pub mod nvml;
 pub mod precision;
+pub mod reline;
 pub mod process;
 pub mod progress;
 pub mod run;

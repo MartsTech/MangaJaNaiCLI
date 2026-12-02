@@ -56,10 +56,24 @@ type Device = *mut c_void;
 
 /// The NVIDIA GPUs, or an empty list when there is no NVIDIA driver (or NVML fails).
 pub fn gpus() -> Vec<Gpu> {
-    detect().unwrap_or_default()
+    detect().unwrap_or_default().into_iter().map(|(gpu, _)| gpu).collect()
 }
 
-fn detect() -> Option<Vec<Gpu>> {
+/// The CUDA UUID for a uniquely named NVIDIA GPU, used to expose the selected device to a helper
+/// process without guessing CUDA's ordinal ordering.
+pub fn cuda_uuid_for_name(name: &str) -> Result<String, String> {
+    let devices = detect().ok_or("could not query NVIDIA GPU identities through NVML")?;
+    let matching: Vec<_> = devices.iter().filter(|(gpu, _)| gpu.name.eq_ignore_ascii_case(name.trim())).collect();
+    if matching.len() > 1 {
+        return Err(format!("multiple NVIDIA GPUs are named '{name}'; refusing ambiguous ReLine device selection"));
+    }
+    matching
+        .first()
+        .and_then(|(_, uuid)| uuid.clone())
+        .ok_or_else(|| format!("selected GPU '{name}' has no matching NVML CUDA UUID"))
+}
+
+fn detect() -> Option<Vec<(Gpu, Option<String>)>> {
     let name = if cfg!(windows) { "nvml.dll" } else { "libnvidia-ml.so.1" };
     // SAFETY: NVML's initializers are the driver's own; nothing else runs at load.
     let lib = unsafe { libloading::Library::new(name) }.ok()?;
@@ -74,6 +88,7 @@ fn detect() -> Option<Vec<Gpu>> {
             lib.get(b"nvmlDeviceGetCudaComputeCapability\0").ok()?;
         let dev_name: libloading::Symbol<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int> =
             lib.get(b"nvmlDeviceGetName\0").ok()?;
+        let uuid = lib.get::<unsafe extern "C" fn(Device, *mut c_char, c_uint) -> c_int>(b"nvmlDeviceGetUUID\0").ok();
         if init() != 0 {
             return None;
         }
@@ -95,7 +110,12 @@ fn detect() -> Option<Vec<Gpu>> {
                 } else {
                     "NVIDIA GPU".into()
                 };
-                out.push(Gpu { name, major, minor });
+                let uuid = uuid.as_ref().and_then(|get_uuid| {
+                    let mut buf = [0 as c_char; 96];
+                    (get_uuid(d, buf.as_mut_ptr(), buf.len() as c_uint) == 0)
+                        .then(|| std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+                });
+                out.push((Gpu { name, major, minor }, uuid));
             }
         }
         shutdown();

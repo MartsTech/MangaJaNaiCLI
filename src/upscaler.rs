@@ -323,6 +323,8 @@ pub struct Upscaler {
     /// The wavelet color fix's compute context on the same GPU, opened on first use. The error is kept
     /// so a GPU that can't run it isn't retried for every page.
     wavelet: Option<Result<WaveletGpu, String>>,
+    /// Persistent ReLine worker for the current CLI `.pth` model.
+    reline_worker: Option<crate::reline::RelineWorker>,
     /// The model files whose precision hint was already given (once per file, not per tile).
     hinted: HashSet<PathBuf>,
     /// On TensorRT-RTX: where to open the TensorRT context a failed model falls back to.
@@ -431,6 +433,7 @@ impl Upscaler {
                         backend,
                         device: device.clone(),
                         wavelet: None,
+                        reline_worker: None,
                         hinted: HashSet::new(),
                         fallback,
                         model_dirs,
@@ -837,6 +840,15 @@ impl Upscaler {
         Ok(out)
     }
 
+    /// Run a `.pth` model through a persistent ReLine upscale node.
+    pub fn upscale_reline(&mut self, path: &Path, tile: Tile, w: u32, h: u32, channels: u8, pixels: &[u8]) -> Result<(Vec<u8>, u32), String> {
+        if self.reline_worker.as_ref().is_none_or(|worker| !worker.matches(path, tile)) {
+            self.reline_worker = None;
+            self.reline_worker = Some(crate::reline::RelineWorker::spawn(path, tile, &self.device.name)?);
+        }
+        self.reline_worker.as_mut().expect("worker initialized").upscale(w, h, channels, pixels)
+    }
+
     /// Time a ready fitted engine's first pages against the square's, and drop it if it isn't
     /// faster ([`CHECK_PAGES`]).
     fn check_fitted(&mut self, path: &Path, shape: Shape, secs: f64) {
@@ -945,19 +957,37 @@ impl Upscaler {
     /// their extremes (`max·mean + min·(1 − mean)`, chaiNNer's denoise, which suppresses model noise
     /// in semi-transparent areas). The color is the black pass un-premultiplied.
     pub fn upscale_with_alpha(&mut self, path: &Path, tile: Tile, w: u32, h: u32, channels: u8, pixels: &[u8]) -> Result<(Vec<u8>, u32), String> {
-        let cc = (channels - 1) as usize;
-        let n = channels as usize;
-        if let Some(a) = uniform_alpha(pixels, n) {
-            let color: Vec<u8> = pixels.chunks_exact(n).flat_map(|px| px[..cc].iter().copied()).collect();
-            let (up, scale) = self.upscale(path, tile, w, h, cc as u8, &color)?;
-            let out = up.chunks_exact(cc).flat_map(|px| px.iter().copied().chain([a])).collect();
-            return Ok((out, scale));
-        }
-        let (on_black, on_white) = on_black_and_white(pixels, n);
-        let (black, scale) = self.upscale(path, tile, w, h, cc as u8, &on_black)?;
-        let (white, _) = self.upscale(path, tile, w, h, cc as u8, &on_white)?;
-        Ok((recover_alpha(&black, &white, cc), scale))
+        upscale_with_alpha_using(channels, pixels, |color_channels, color| {
+            self.upscale(path, tile, w, h, color_channels, color)
+        })
     }
+
+    /// `.pth` equivalent of [`Upscaler::upscale_with_alpha`].
+    pub fn upscale_reline_with_alpha(&mut self, path: &Path, tile: Tile, w: u32, h: u32, channels: u8, pixels: &[u8]) -> Result<(Vec<u8>, u32), String> {
+        upscale_with_alpha_using(channels, pixels, |color_channels, color| {
+            self.upscale_reline(path, tile, w, h, color_channels, color)
+        })
+    }
+}
+
+fn upscale_with_alpha_using(
+    channels: u8,
+    pixels: &[u8],
+    mut upscale: impl FnMut(u8, &[u8]) -> Result<(Vec<u8>, u32), String>,
+) -> Result<(Vec<u8>, u32), String> {
+    let color_channels = channels - 1;
+    let n = channels as usize;
+    let cc = color_channels as usize;
+    if let Some(a) = uniform_alpha(pixels, n) {
+        let color: Vec<u8> = pixels.chunks_exact(n).flat_map(|px| px[..cc].iter().copied()).collect();
+        let (up, scale) = upscale(color_channels, &color)?;
+        let out = up.chunks_exact(cc).flat_map(|px| px.iter().copied().chain([a])).collect();
+        return Ok((out, scale));
+    }
+    let (on_black, on_white) = on_black_and_white(pixels, n);
+    let (black, scale) = upscale(color_channels, &on_black)?;
+    let (white, _) = upscale(color_channels, &on_white)?;
+    Ok((recover_alpha(&black, &white, cc), scale))
 }
 
 /// The alpha value every pixel has, if they all have the same one (`n` channels, alpha last).

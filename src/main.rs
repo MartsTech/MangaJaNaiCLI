@@ -2,5 +2,5 @@
 //! same program as `mangajanai`; see `cli.rs`.
 
 fn main() {
-    mangajanai_cli::cli::main();
+    mangajanai_cli::cli::main(false);
 }

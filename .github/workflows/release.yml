@@ -4,8 +4,8 @@ name: release
 # two names). A v* tag matching Cargo.toml's version builds and publishes a Release with:
 #   mangajanai-cli-windows-x64.zip   mangajanai_upscale.exe alone: MangaJaNaiConverterGui's package
 #                                    builder downloads it from the release whose tag it pins
-#   mangajanai-windows-x64.zip       mangajanai.exe + libaji + the VC++ runtime
-#   mangajanai-linux-x64.tar.zst     mangajanai + libaji (TensorRT backend)
+#   mangajanai-windows-x64.zip       mangajanai.exe + libaji + the VC++ runtime + Python/uv sidecar
+#   mangajanai-linux-x64.tar.zst     mangajanai + libaji + Python/uv sidecar (TensorRT backend)
 # `mangajanai setup` then downloads the GPU runtime (animejanai-inference's runtime-<n> release) and
 # the models next to the program.
 on:
@@ -77,6 +77,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Bundle Python and uv sidecar
+        run: |
+          python -m pip install uv
+          python python/build_reline_runtime.py
       - name: Install meson + ninja
         run: pip install -U meson ninja
       - name: dav1d env
@@ -107,9 +111,8 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static"
 
       # mangajanai-cli-windows-x64.zip: mangajanai_upscale.exe alone, as MangaJaNai GUI's builder expects.
-      # mangajanai-windows-x64.zip: mangajanai.exe with libaji (AJI_VERSION) and the VC++ runtime its
-      # DLLs link dynamically (app-local, as the redistributable terms allow), so `mangajanai setup`
-      # only has to fetch the GPU runtime and the models.
+      # mangajanai-windows-x64.zip: mangajanai.exe, Python/uv sidecar, libaji (AJI_VERSION) and the
+      # VC++ runtime its DLLs link dynamically (app-local, as the redistributable terms allow).
       - name: Package
         shell: pwsh
         env:
@@ -119,6 +122,8 @@ jobs:
           Copy-Item target/release/mangajanai_upscale.exe package/
           Compress-Archive -Path package/* -DestinationPath mangajanai-cli-windows-x64.zip -Force
           Copy-Item target/release/mangajanai.exe package-trt/
+          Copy-Item -Recurse target/reline-runtime package-trt/reline-runtime
+          python python/verify_reline_runtime.py package-trt/reline-runtime
           gh release download $env:AJI_VERSION -R the-database/animejanai-inference -p aji-windows-x64.zip
           Expand-Archive aji-windows-x64.zip aji
           foreach ($f in 'aji.dll', 'aji_trt.dll', 'aji_dml.dll') { Copy-Item "aji/$f" package-trt/ }
@@ -193,6 +198,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Bundle Python and uv sidecar
+        run: |
+          python -m pip install uv
+          python python/build_reline_runtime.py
       - name: Install meson + ninja
         run: pip install -U meson ninja
       - name: Build dav1d static
@@ -219,6 +228,8 @@ jobs:
           tar --zstd -xf aji-linux-x64.tar.zst -C aji
           cp aji/libaji.so aji/libaji_trt.so stage/
           cp target/release/mangajanai stage/
+          cp -a target/reline-runtime stage/reline-runtime
+          python python/verify_reline_runtime.py stage/reline-runtime
           strip stage/mangajanai
           tar --zstd -C stage -cf mangajanai-linux-x64.tar.zst .
           tar --zstd -tvf mangajanai-linux-x64.tar.zst

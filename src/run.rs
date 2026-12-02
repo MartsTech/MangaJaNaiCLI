@@ -379,12 +379,12 @@ fn prepare_stage(item: Item, job: &Job, resizer: &mut Resizer) -> Stage {
     }
 }
 
-fn infer_stage(stage: Stage, up: &mut Option<Upscaler>, up_err: &Option<String>) -> Stage {
+fn infer_stage(stage: Stage, up: &mut Option<Upscaler>, up_err: &Option<String>, allow_pth_models: bool) -> Stage {
     match stage {
         Stage::Work { seq, label, dest, work, original } => {
             let res = match (needs_model(&work), up.as_mut()) {
                 (false, _) => Ok(work),
-                (true, Some(up)) => catch(|| process::infer(work, up)),
+                (true, Some(up)) => catch(|| process::infer(work, up, allow_pth_models)),
                 (true, None) => Err(up_err.clone().unwrap_or_else(|| "no upscaling backend".into())),
             };
             match res {
@@ -686,7 +686,15 @@ pub fn default_workers(threads: usize, inference_threads: usize) -> usize {
 /// Run the batch over `inputs`, in order. Each of `upscalers` (one per GPU) gets an inference
 /// thread that opens it lazily (so a run that needs no model never loads the runtime) and then takes
 /// prepared images as it frees up. `worker_count` sizes the CPU pools (default: [`default_workers`]).
-pub fn run(inputs: Vec<Input>, output: Output, job: Job, upscalers: Vec<OpenUpscaler>, pause: Arc<Pause>, worker_count: Option<usize>) {
+pub fn run(
+    inputs: Vec<Input>,
+    output: Output,
+    job: Job,
+    upscalers: Vec<OpenUpscaler>,
+    pause: Arc<Pause>,
+    worker_count: Option<usize>,
+    allow_pth_models: bool,
+) {
     let threads = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let n = worker_count.unwrap_or_else(|| default_workers(threads, upscalers.len().max(1))).max(1);
     let job = Arc::new(job);
@@ -745,7 +753,7 @@ pub fn run(inputs: Vec<Input>, output: Output, job: Job, upscalers: Vec<OpenUpsc
                         u.set_pages_left(before.div_ceil(gpus as u64));
                     }
                 }
-                if infer_tx.send(infer_stage(stage, &mut up, &up_err)).is_err() {
+                if infer_tx.send(infer_stage(stage, &mut up, &up_err, allow_pth_models)).is_err() {
                     break;
                 }
             }

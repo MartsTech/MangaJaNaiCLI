@@ -124,24 +124,141 @@ pub fn prepare(bytes: &[u8], job: &Job, name: &str, resizer: &mut Resizer) -> Re
     Ok(Work { w: cw, h: ch, channels, pixels, color_reference, base: (cw, ch), chain })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModelRuntime {
+    Libaji,
+    Reline,
+}
+
+struct UpscaleRequest<'a> {
+    path: &'a std::path::Path,
+    tile: Tile,
+    w: u32,
+    h: u32,
+    channels: u8,
+    pixels: &'a [u8],
+}
+
+fn model_runtime(path: &std::path::Path, allow_pth_models: bool) -> Result<ModelRuntime, String> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pth")) {
+        return if allow_pth_models {
+            Ok(ModelRuntime::Reline)
+        } else {
+            Err(format!(
+                "{} is not an ONNX model; convert it to ONNX to use it with MangaJaNai GUI 2.0",
+                path.display()
+            ))
+        };
+    }
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
+        return Ok(ModelRuntime::Libaji);
+    }
+    Err(format!(
+        "{} is not an ONNX model; convert it to ONNX to use it with MangaJaNai GUI 2.0",
+        path.display()
+    ))
+}
+
+trait ModelUpscaler {
+    fn resolve(&self, model: &str) -> Option<std::path::PathBuf>;
+
+    fn upscale_model(
+        &mut self,
+        runtime: ModelRuntime,
+        request: UpscaleRequest<'_>,
+    ) -> Result<(Vec<u8>, u32), String>;
+
+    fn wavelet_gpu(&mut self) -> Result<&wavelet_color_fix::WaveletGpu, String>;
+}
+
+impl ModelUpscaler for Upscaler {
+    fn resolve(&self, model: &str) -> Option<std::path::PathBuf> {
+        Upscaler::resolve(self, model)
+    }
+
+    fn upscale_model(
+        &mut self,
+        runtime: ModelRuntime,
+        request: UpscaleRequest<'_>,
+    ) -> Result<(Vec<u8>, u32), String> {
+        let alpha = request.channels == 2 || request.channels == 4;
+        match (runtime, alpha) {
+            (ModelRuntime::Reline, true) => {
+                self.upscale_reline_with_alpha(
+                    request.path,
+                    request.tile,
+                    request.w,
+                    request.h,
+                    request.channels,
+                    request.pixels,
+                )
+            }
+            (ModelRuntime::Reline, false) => {
+                self.upscale_reline(
+                    request.path,
+                    request.tile,
+                    request.w,
+                    request.h,
+                    request.channels,
+                    request.pixels,
+                )
+            }
+            (ModelRuntime::Libaji, true) => {
+                self.upscale_with_alpha(
+                    request.path,
+                    request.tile,
+                    request.w,
+                    request.h,
+                    request.channels,
+                    request.pixels,
+                )
+            }
+            (ModelRuntime::Libaji, false) => self.upscale(
+                request.path,
+                request.tile,
+                request.w,
+                request.h,
+                request.channels,
+                request.pixels,
+            ),
+        }
+    }
+
+    fn wavelet_gpu(&mut self) -> Result<&wavelet_color_fix::WaveletGpu, String> {
+        Upscaler::wavelet_gpu(self)
+    }
+}
+
 /// Run the chain's model, if it has one.
-pub fn infer(mut work: Work, up: &mut Upscaler) -> Result<Work, String> {
+pub fn infer(work: Work, up: &mut Upscaler, allow_pth_models: bool) -> Result<Work, String> {
+    infer_with(work, up, allow_pth_models)
+}
+
+fn infer_with<U: ModelUpscaler>(
+    mut work: Work,
+    up: &mut U,
+    allow_pth_models: bool,
+) -> Result<Work, String> {
     let Some(c) = &work.chain else { return Ok(work) };
     let model = c.model_file_path.trim();
     if model.is_empty() || model == "No Model" {
         return Ok(work);
     }
     let path = up.resolve(model).ok_or_else(|| format!("model not found: {model}"))?;
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
-        return Err(format!("{model} is not an ONNX model; convert it to ONNX to use it with MangaJaNai GUI 2.0"));
-    }
+    let runtime = model_runtime(&path, allow_pth_models)?;
     let color_reference = work.color_reference.take();
     let tile = Tile::from_setting(&c.model_tile_size);
-    let (mut out, scale) = if work.channels == 2 || work.channels == 4 {
-        up.upscale_with_alpha(&path, tile, work.w, work.h, work.channels, &work.pixels)?
-    } else {
-        up.upscale(&path, tile, work.w, work.h, work.channels, &work.pixels)?
-    };
+    let (mut out, scale) = up.upscale_model(
+        runtime,
+        UpscaleRequest {
+            path: &path,
+            tile,
+            w: work.w,
+            h: work.h,
+            channels: work.channels,
+            pixels: &work.pixels,
+        },
+    )?;
     work.w *= scale;
     work.h *= scale;
     if let Some(reference) = color_reference {
@@ -211,6 +328,36 @@ pub fn finish(work: Work, job: &Job, name: &str, resizer: &mut Resizer) -> Resul
 mod tests {
     use super::*;
 
+    struct RecordingUpscaler {
+        model_path: std::path::PathBuf,
+        runtime: Option<ModelRuntime>,
+    }
+
+    impl ModelUpscaler for RecordingUpscaler {
+        fn resolve(&self, _model: &str) -> Option<std::path::PathBuf> {
+            Some(self.model_path.clone())
+        }
+
+        fn upscale_model(
+            &mut self,
+            runtime: ModelRuntime,
+            request: UpscaleRequest<'_>,
+        ) -> Result<(Vec<u8>, u32), String> {
+            self.runtime = Some(runtime);
+            let mut row = Vec::new();
+            for pixel in request.pixels.chunks_exact(request.channels as usize) {
+                row.extend_from_slice(pixel);
+                row.extend_from_slice(pixel);
+            }
+            let output = row.iter().chain(&row).copied().collect();
+            Ok((output, 2))
+        }
+
+        fn wavelet_gpu(&mut self) -> Result<&wavelet_color_fix::WaveletGpu, String> {
+            unreachable!("grayscale test images do not invoke wavelet color fix")
+        }
+    }
+
     fn job(target: Target, pre_resize_height: i32) -> Job {
         let chain = Chain {
             is_grayscale: true,
@@ -267,6 +414,87 @@ mod tests {
         assert_eq!((reference.w, reference.h), (2, 2));
         assert_eq!(reference.pixels, pixels);
         assert_eq!((work.w, work.h), (1, 1));
+    }
+
+    #[test]
+    fn pth_inference_uses_reline_and_leaves_final_processing_in_rust() {
+        let pixels = vec![40, 180];
+        let bytes = encode::encode(
+            &Out {
+                w: 2,
+                h: 1,
+                channels: 1,
+                pixels: pixels.clone(),
+            },
+            Format::Png,
+            80,
+            None,
+            false,
+        )
+        .unwrap();
+        let chain = Chain {
+            is_grayscale: true,
+            is_color: true,
+            model_file_path: "model.PTH".into(),
+            ..Chain::default()
+        };
+        let job = Job {
+            chains: vec![chain],
+            threshold: 12,
+            target: Target::Scale(2.0),
+            format: Format::Png,
+            quality: 80,
+            distance: None,
+            lossless: false,
+        };
+        let mut resizer = Resizer::new();
+        let work = prepare(&bytes, &job, "gray", &mut resizer).unwrap();
+        let mut up = RecordingUpscaler {
+            model_path: "model.PTH".into(),
+            runtime: None,
+        };
+
+        let work = infer_with(work, &mut up, true).unwrap();
+        assert_eq!(up.runtime, Some(ModelRuntime::Reline));
+        assert_eq!((work.w, work.h, work.channels), (4, 2, 1));
+        assert_eq!(work.pixels, vec![40, 40, 180, 180, 40, 40, 180, 180]);
+        assert_eq!(work.base, (2, 1));
+
+        let output = finish(work, &job, "gray", &mut resizer).unwrap();
+        let decoded = decode::decode(&output).unwrap();
+        assert_eq!((decoded.w, decoded.h, decoded.channels), (4, 2, 1));
+        assert_eq!(decoded.pixels, vec![40, 40, 180, 180, 40, 40, 180, 180]);
+    }
+
+    #[test]
+    fn cli_only_gate_rejects_pth_before_dispatching_any_upscale() {
+        let work = Work {
+            w: 1,
+            h: 1,
+            channels: 1,
+            pixels: vec![80],
+            color_reference: None,
+            base: (1, 1),
+            chain: Some(Chain {
+                model_file_path: "model.PTH".into(),
+                ..Chain::default()
+            }),
+        };
+        let mut up = RecordingUpscaler {
+            model_path: "model.PTH".into(),
+            runtime: None,
+        };
+        let error = infer_with(work, &mut up, false).err().unwrap();
+        assert!(error.contains("not an ONNX model"));
+        assert_eq!(up.runtime, None);
+    }
+
+    #[test]
+    fn onnx_inference_keeps_the_libaji_route() {
+        assert_eq!(
+            model_runtime(std::path::Path::new("model.ONNX"), true),
+            Ok(ModelRuntime::Libaji)
+        );
     }
 
     #[test]

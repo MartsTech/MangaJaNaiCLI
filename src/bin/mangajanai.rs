@@ -2,5 +2,5 @@
 //! `mangajanai_upscale` (MangaJaNai GUI's backend); see `cli.rs`.
 
 fn main() {
-    mangajanai_cli::cli::main();
+    mangajanai_cli::cli::main(true);
 }
