@@ -22,6 +22,7 @@ use yosh_image::aji::{Aji, Backend, Context, ContextParams, Device, LoadParams, 
 use yosh_image::tiles::{Budget, EVEN_TILES, big_tiles_for, even_tile, fits_memory, scratch};
 
 use crate::tiles::{self, FALLBACK, MemoryUse, Shape, Tile};
+use crate::wavelet_color_fix::{self, WaveletGpu};
 use crate::{nvml, precision, progress};
 
 /// Auto mode's state for one model and fitted shape (TensorRT-RTX and DirectML).
@@ -319,6 +320,9 @@ pub struct Upscaler {
     backend: Backend,
     /// The device `ctx` runs on, for the precision hints.
     device: Device,
+    /// The wavelet color fix's compute context on the same GPU, opened on first use. The error is kept
+    /// so a GPU that can't run it isn't retried for every page.
+    wavelet: Option<Result<WaveletGpu, String>>,
     /// The model files whose precision hint was already given (once per file, not per tile).
     hinted: HashSet<PathBuf>,
     /// On TensorRT-RTX: where to open the TensorRT context a failed model falls back to.
@@ -426,6 +430,7 @@ impl Upscaler {
                         aji: aji.clone(),
                         backend,
                         device: device.clone(),
+                        wavelet: None,
                         hinted: HashSet::new(),
                         fallback,
                         model_dirs,
@@ -455,6 +460,26 @@ impl Upscaler {
             }
         }
         Err(err)
+    }
+
+    /// The wavelet color fix's GPU context, on the physical GPU this upscaler runs on. libaji exposes no
+    /// compute API, so this is a separate (wgpu) context, matched by the stable device id where possible.
+    /// No CPU fallback.
+    pub fn wavelet_gpu(&mut self) -> Result<&WaveletGpu, String> {
+        let (name, id, vram) = (
+            self.device.name.clone(),
+            self.device.id,
+            self.device.vram_bytes,
+        );
+        // The per-call budget scales with the GPU's VRAM; the wavelet buffers share it with the loaded model.
+        let open = || {
+            WaveletGpu::open(Some(&name), Some(id))
+                .map(|g| g.with_budget(wavelet_color_fix::budget_for_vram(vram)))
+        };
+        match self.wavelet.get_or_insert_with(open) {
+            Ok(g) => Ok(g),
+            Err(e) => Err(e.clone()),
+        }
     }
 
     /// Closes the models and contexts, then has libaji release the device: on the CUDA backends

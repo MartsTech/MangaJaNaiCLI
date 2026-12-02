@@ -19,3 +19,4 @@ pub mod setup;
 pub mod store;
 pub mod tiles;
 pub mod upscaler;
+pub mod wavelet_color_fix;

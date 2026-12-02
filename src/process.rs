@@ -10,6 +10,7 @@ use crate::levels;
 use crate::settings::{Chain, Format, Target};
 use crate::tiles::Tile;
 use crate::upscaler::Upscaler;
+use crate::wavelet_color_fix::{self, Dim};
 
 /// The workflow settings every image needs.
 pub struct Job {
@@ -30,10 +31,18 @@ pub struct Work {
     pub h: u32,
     pub channels: u8,
     pub pixels: Vec<u8>,
+    /// Original RGB pixels for a color image that will be run through a model.
+    pub color_reference: Option<ColorReference>,
     /// The size the final size goes by: the decoded size, or the chain's pre-resized size (a
     /// pre-resize says what the page's real resolution is, so 4x is 4x of that).
     pub base: (u32, u32),
     pub chain: Option<Chain>,
+}
+
+pub struct ColorReference {
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>,
 }
 
 fn luma_alpha(rgba: &[u8]) -> Vec<u8> {
@@ -57,6 +66,15 @@ pub fn prepare(bytes: &[u8], job: &Job, name: &str, resizer: &mut Resizer) -> Re
     let target = chain::limit(job.target, (w, h));
     let scale = chain::required_scale(target, (w, h));
     let chain = chain::select(&job.chains, (w, h), gray, scale).cloned();
+    let has_model = chain.as_ref().is_some_and(|c| {
+        let model = c.model_file_path.trim();
+        !model.is_empty() && model != "No Model"
+    });
+    let color_reference = (!gray && has_model).then(|| ColorReference {
+        w,
+        h,
+        pixels: rgba_to_rgb(&img.pixels),
+    });
     let scale_s = if job.target == Target::Native {
         "model scale".to_string()
     } else if target != job.target {
@@ -103,7 +121,7 @@ pub fn prepare(bytes: &[u8], job: &Job, name: &str, resizer: &mut Resizer) -> Re
             }
         }
     }
-    Ok(Work { w: cw, h: ch, channels, pixels, base: (cw, ch), chain })
+    Ok(Work { w: cw, h: ch, channels, pixels, color_reference, base: (cw, ch), chain })
 }
 
 /// Run the chain's model, if it has one.
@@ -117,14 +135,27 @@ pub fn infer(mut work: Work, up: &mut Upscaler) -> Result<Work, String> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
         return Err(format!("{model} is not an ONNX model; convert it to ONNX to use it with MangaJaNai GUI 2.0"));
     }
+    let color_reference = work.color_reference.take();
     let tile = Tile::from_setting(&c.model_tile_size);
-    let (out, scale) = if work.channels == 2 || work.channels == 4 {
+    let (mut out, scale) = if work.channels == 2 || work.channels == 4 {
         up.upscale_with_alpha(&path, tile, work.w, work.h, work.channels, &work.pixels)?
     } else {
         up.upscale(&path, tile, work.w, work.h, work.channels, &work.pixels)?
     };
     work.w *= scale;
     work.h *= scale;
+    if let Some(reference) = color_reference {
+        // GPU only: the fix runs on the GPU the model ran on, on the 8-bit buffers directly.
+        out = wavelet_color_fix::maybe_apply_wavelet_color_fix(
+            || up.wavelet_gpu(),
+            out,
+            Dim::new(work.w as usize, work.h as usize, work.channels as usize),
+            &reference.pixels,
+            Dim::new(reference.w as usize, reference.h as usize, 3),
+            Some(model),
+            5,
+        );
+    }
     work.pixels = out;
     Ok(work)
 }
@@ -202,6 +233,40 @@ mod tests {
         let work = prepare(&bytes, job, "page", &mut resizer).unwrap();
         let out = decode::decode(&finish(work, job, "page", &mut resizer).unwrap()).unwrap();
         (out.w, out.h)
+    }
+
+    #[test]
+    fn keeps_original_color_reference_before_pre_resize() {
+        let pixels = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let bytes = encode::encode(
+            &Out { w: 2, h: 2, channels: 3, pixels: pixels.clone() },
+            Format::Png,
+            80,
+            None,
+            false,
+        )
+        .unwrap();
+        let chain = Chain {
+            is_color: true,
+            model_file_path: "2x_color.onnx".into(),
+            resize_height_before_upscale: Some(1),
+            ..Chain::default()
+        };
+        let job = Job {
+            chains: vec![chain],
+            threshold: 12,
+            target: Target::Scale(2.0),
+            format: Format::Png,
+            quality: 80,
+            distance: None,
+            lossless: false,
+        };
+        let work = prepare(&bytes, &job, "color", &mut Resizer::new()).unwrap();
+        let reference = work.color_reference.unwrap();
+
+        assert_eq!((reference.w, reference.h), (2, 2));
+        assert_eq!(reference.pixels, pixels);
+        assert_eq!((work.w, work.h), (1, 1));
     }
 
     #[test]

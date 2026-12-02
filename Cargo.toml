@@ -53,6 +53,8 @@ libloading = "0.9"
 # The shared runtime pack store (setup --store): TensorRT, TensorRT-RTX and the models installed once
 # per user and shared with the other apps. Pinned to a commit of the-database/aji-runtime.
 aji-runtime = { git = "https://github.com/the-database/aji-runtime", rev = "b40539fd1c878c02e068b25ffb3f28f5ec0b0385" }
+wgpu = "30.0.2"
+pollster = "1.0.3"
 
 [build-dependencies]
 embed-manifest = "1.5.1"
