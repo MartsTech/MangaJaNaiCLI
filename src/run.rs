@@ -14,8 +14,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -23,9 +23,13 @@ use yosh_image::archive;
 use yosh_image::decode::{Animation, animation};
 use yosh_image::resize::Resizer;
 
+use crate::chain;
+use crate::encode::{self, Out};
 use crate::process::{self, Job, Work};
 use crate::progress;
+use crate::settings::{Chain, Format, Target};
 use crate::upscaler::Upscaler;
+use crate::webtoon::{self, ArchiveParams, Image, QueueOptions};
 
 /// Inputs counted as images and archives (matched case-insensitively).
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "avif", "tif", "tiff", "jxl"];
@@ -58,8 +62,13 @@ pub struct Output {
 impl Output {
     /// Whether the output at `path` is kept (not redone).
     fn keeps(&self, path: &Path) -> bool {
-        let Ok(meta) = std::fs::metadata(path) else { return false };
-        !self.overwrite || self.keep_since.is_some_and(|since| meta.modified().is_ok_and(|m| m >= since))
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        !self.overwrite
+            || self
+                .keep_since
+                .is_some_and(|since| meta.modified().is_ok_and(|m| m >= since))
     }
 }
 
@@ -158,10 +167,39 @@ enum Dest {
 }
 
 enum Item {
-    Image { seq: u64, label: String, src: Src, dest: Dest },
-    Raw { seq: u64, name: String, bytes: Vec<u8>, is_dir: bool },
-    BeginArchive { seq: u64, out: PathBuf, entries: usize },
-    EndArchive { seq: u64 },
+    Image {
+        seq: u64,
+        label: String,
+        src: Src,
+        dest: Dest,
+    },
+    WebtoonChunk {
+        seq: u64,
+        label: String,
+        image: Image<u8>,
+        base_stem: String,
+        unpadded_h: usize,
+    },
+    ArchiveProgress {
+        seq: u64,
+    },
+    WebtoonGroupEnd {
+        seq: u64,
+    },
+    Raw {
+        seq: u64,
+        name: String,
+        bytes: Vec<u8>,
+        is_dir: bool,
+    },
+    BeginArchive {
+        seq: u64,
+        out: PathBuf,
+        entries: usize,
+    },
+    EndArchive {
+        seq: u64,
+    },
 }
 
 enum Src {
@@ -170,14 +208,53 @@ enum Src {
 }
 
 enum Stage {
-    Work { seq: u64, label: String, dest: Dest, work: Work, original: Option<Vec<u8>> },
-    Done { seq: u64, done: Done },
+    Work {
+        seq: u64,
+        label: String,
+        dest: Dest,
+        work: Work,
+        original: Option<Vec<u8>>,
+        webtoon: Option<WebtoonMeta>,
+    },
+    Done {
+        seq: u64,
+        done: Done,
+    },
+}
+
+#[derive(Clone)]
+struct WebtoonMeta {
+    original_width: u32,
+    padded_height: u32,
+    unpadded_h: usize,
+    base_stem: String,
 }
 
 enum Done {
-    Write { dest: Dest, bytes: Vec<u8> },
-    Raw { name: String, bytes: Vec<u8>, is_dir: bool },
-    BeginArchive { out: PathBuf, entries: usize },
+    Write {
+        dest: Dest,
+        bytes: Vec<u8>,
+    },
+    WebtoonPiece {
+        label: String,
+        image: Out,
+        base_stem: String,
+    },
+    WebtoonGroupEnd,
+    ArchiveProgress,
+    WebtoonFailed {
+        label: String,
+        err: String,
+    },
+    Raw {
+        name: String,
+        bytes: Vec<u8>,
+        is_dir: bool,
+    },
+    BeginArchive {
+        out: PathBuf,
+        entries: usize,
+    },
     EndArchive,
     Failed { label: String, dest: Dest, err: String, original: Option<Vec<u8>> },
     /// An animation, copied unchanged: `dest` already names the copy (see [`copy_dest`]).
@@ -213,6 +290,7 @@ struct Walker<'a> {
     tx: SyncSender<Item>,
     seq: u64,
     out: &'a Output,
+    job: &'a Job,
 }
 
 impl Walker<'_> {
@@ -248,14 +326,37 @@ impl Walker<'_> {
             return true;
         }
         let entries = match archive::list(src) {
-            Ok(e) => e.len(),
+            Ok(e) => e,
             Err(e) => {
                 progress::error(&src.display().to_string(), &e.to_string());
                 return true;
             }
         };
+        let entry_count = entries.len();
+        if ext_in(src, &["cbz"])
+            && src
+                .file_stem()
+                .is_some_and(|s| webtoon::is_webtoon_name(&s.to_string_lossy()))
+            && let Some(alive) = self.webtoon_archive(src, &dest, &entries)
+        {
+            return alive;
+        }
+        self.regular_archive(src, &dest, format_ext, entry_count)
+    }
+
+    fn regular_archive(
+        &mut self,
+        src: &Path,
+        dest: &Path,
+        format_ext: &str,
+        entries: usize,
+    ) -> bool {
         let seq = self.next_seq();
-        if !self.send(Item::BeginArchive { seq, out: dest, entries }) {
+        if !self.send(Item::BeginArchive {
+            seq,
+            out: dest.to_path_buf(),
+            entries,
+        }) {
             return false;
         }
         let mut alive = true;
@@ -276,6 +377,330 @@ impl Walker<'_> {
         }
         let seq = self.next_seq();
         alive && self.send(Item::EndArchive { seq })
+    }
+
+    fn webtoon_archive(
+        &mut self,
+        src: &Path,
+        dest: &Path,
+        entries: &[archive::Entry],
+    ) -> Option<bool> {
+        let file = match std::fs::File::open(src) {
+            Ok(file) => file,
+            Err(_) => return None,
+        };
+        let zip = match zip::ZipArchive::new(file) {
+            Ok(zip) => zip,
+            Err(_) => return None,
+        };
+        let (mut zip, names) = ZipWebtoonArchive::new(zip, entries)?;
+        let (target_scale, target_width, target_height) = match self.job.target {
+            Target::Scale(scale) => (Some(scale), 0, 0),
+            Target::Width(width) => (None, width as usize, 0),
+            Target::Height(height) => (None, 0, height as usize),
+            Target::Fit(width, height) => (None, width as usize, height as usize),
+            Target::Native => (None, 0, 0),
+        };
+        let extensions = [
+            ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".avif", ".gif", ".jxl", ".tif", ".tiff",
+        ];
+        let params = ArchiveParams {
+            target_scale,
+            target_width,
+            target_height,
+            chains: &self.job.chains,
+            grayscale_detection_threshold: self.job.threshold,
+            image_extensions: &extensions,
+        };
+        let mut hooks = PipelineWebtoon::new(
+            &self.tx,
+            self.seq,
+            dest.to_path_buf(),
+            entries.len(),
+            self.job,
+        );
+        let result = webtoon::process_webtoon_archive(
+            &mut zip,
+            &names,
+            &src.file_stem()?.to_string_lossy(),
+            &params,
+            &mut hooks,
+        );
+        self.seq = hooks.seq;
+        match result {
+            Ok(true) => {
+                if hooks.ensure_archive().is_err() || hooks.end_archive().is_err() {
+                    return Some(false);
+                }
+                Some(true)
+            }
+            Ok(false) => None,
+            Err(err) if hooks.started => {
+                progress::error(&src.display().to_string(), &err.to_string());
+                let _ = hooks.end_archive();
+                Some(hooks.alive)
+            }
+            Err(err) => {
+                progress::log(&format!(
+                    "Webtoon mode could not inspect {}; using ordinary archive processing: {err}",
+                    src.display()
+                ));
+                None
+            }
+        }
+    }
+}
+
+struct ZipWebtoonArchive<R> {
+    zip: zip::ZipArchive<R>,
+    indices: HashMap<String, usize>,
+}
+
+impl<R> ZipWebtoonArchive<R> {
+    fn new(zip: zip::ZipArchive<R>, entries: &[archive::Entry]) -> Option<(Self, Vec<String>)> {
+        let mut indices = HashMap::with_capacity(entries.len());
+        let mut names = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if indices.insert(entry.name.clone(), index).is_some() {
+                return None;
+            }
+            names.push(if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
+            });
+        }
+        Some((Self { zip, indices }, names))
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> webtoon::ArchiveReader for ZipWebtoonArchive<R> {
+    fn read(&mut self, name: &str) -> std::io::Result<Vec<u8>> {
+        let key = name.trim_end_matches('/');
+        let index = *self.indices.get(key).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("archive entry not found: {name}"),
+            )
+        })?;
+        let mut file = self.zip.by_index(index).map_err(std::io::Error::other)?;
+        let mut bytes = Vec::with_capacity((file.size() as usize).min(64 << 20));
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+struct PipelineWebtoon<'a> {
+    tx: &'a SyncSender<Item>,
+    seq: u64,
+    out: PathBuf,
+    entries: usize,
+    job: &'a Job,
+    started: bool,
+    alive: bool,
+}
+
+impl<'a> PipelineWebtoon<'a> {
+    fn new(tx: &'a SyncSender<Item>, seq: u64, out: PathBuf, entries: usize, job: &'a Job) -> Self {
+        Self {
+            tx,
+            seq,
+            out,
+            entries,
+            job,
+            started: false,
+            alive: true,
+        }
+    }
+
+    fn send(&mut self, make: impl FnOnce(u64) -> Item) -> Result<(), webtoon::BoxError> {
+        self.seq += 1;
+        if self.tx.send(make(self.seq)).is_err() {
+            self.alive = false;
+            return Err(Box::new(std::io::Error::other("upscale pipeline stopped")));
+        }
+        Ok(())
+    }
+
+    fn ensure_archive(&mut self) -> Result<(), webtoon::BoxError> {
+        if !self.started {
+            let (out, entries) = (self.out.clone(), self.entries);
+            self.send(|seq| Item::BeginArchive { seq, out, entries })?;
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    fn end_archive(&mut self) -> Result<(), webtoon::BoxError> {
+        self.ensure_archive()?;
+        self.send(|seq| Item::EndArchive { seq })
+    }
+}
+
+impl webtoon::SmartPadding for PipelineWebtoon<'_> {
+    type Chain = Chain;
+
+    fn resolve_target_scale(
+        &self,
+        target_scale: Option<f64>,
+        target_width: usize,
+        target_height: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<f64> {
+        if self.job.target == Target::Native {
+            None
+        } else {
+            Some(target_scale.unwrap_or_else(|| {
+                if target_width > 0 && target_height > 0 {
+                    chain::required_scale(self.job.target, (width as u32, height as u32))
+                } else {
+                    crate::smart_padding::resolve_target_scale(
+                        None,
+                        target_width,
+                        target_height,
+                        width,
+                        height,
+                    )
+                }
+            }))
+        }
+    }
+
+    fn pre_downscale_divisor(&self, chain: &Self::Chain) -> usize {
+        crate::smart_padding::get_pre_downscale_divisor(Some(&crate::smart_padding::ChainDef {
+            resize_factor_before_upscale: chain.resize_factor_before_upscale,
+            model_file_path: Some(chain.model_file_path.clone()),
+        }))
+    }
+
+    fn post_downscale_divisor(
+        &self,
+        native_scale: usize,
+        width: usize,
+        d_pre: usize,
+        target_width: usize,
+        target_scale: Option<f64>,
+    ) -> usize {
+        crate::smart_padding::get_post_downscale_divisor(
+            native_scale,
+            width,
+            d_pre,
+            target_width,
+            target_scale,
+        )
+    }
+
+    fn native_scale(&self, chain: &Self::Chain) -> usize {
+        crate::smart_padding::get_native_scale(Some(&chain.model_file_path), false)
+    }
+}
+
+impl webtoon::WebtoonHooks for PipelineWebtoon<'_> {
+    type Pixel = u8;
+
+    fn read_image(
+        &mut self,
+        bytes: &[u8],
+        _filename: &str,
+    ) -> Result<Image<u8>, webtoon::BoxError> {
+        let decoded = yosh_image::decode::decode(bytes).map_err(std::io::Error::other)?;
+        Image::new(
+            decoded.w as usize,
+            decoded.h as usize,
+            decoded.channels as usize,
+            decoded.pixels,
+        )
+        .map_err(std::io::Error::other)
+        .map_err(Into::into)
+    }
+
+    fn read_dimensions(&mut self, bytes: &[u8]) -> Result<(usize, usize), webtoon::BoxError> {
+        if animation(bytes).is_some() {
+            return Err(std::io::Error::other(
+                "animated archive entry requires ordinary archive processing",
+            )
+            .into());
+        }
+        let decoded = yosh_image::decode::decode(bytes).map_err(std::io::Error::other)?;
+        Ok((decoded.w as usize, decoded.h as usize))
+    }
+
+    fn get_chain_for_image(
+        &mut self,
+        image: &Image<u8>,
+        _target_scale: Option<f64>,
+        _target_width: usize,
+        _target_height: usize,
+        chains: &[Self::Chain],
+        grayscale_detection_threshold: i32,
+    ) -> Option<Self::Chain> {
+        let (w, h) = (image.width as u32, image.height as u32);
+        let gray = if image.channels == 1 {
+            true
+        } else {
+            let rgba = match image.channels {
+                3 => image
+                    .data
+                    .chunks_exact(3)
+                    .flat_map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+                4 => image.data.clone(),
+                _ => return None,
+            };
+            yosh_image::decode::is_grayscale(&rgba, grayscale_detection_threshold)
+        };
+        let target = chain::limit(self.job.target, (w, h));
+        chain::select(chains, (w, h), gray, chain::required_scale(target, (w, h))).cloned()
+    }
+
+    fn queue_image(
+        &mut self,
+        image: Image<u8>,
+        filename: &str,
+        opts: QueueOptions,
+    ) -> Result<(), webtoon::BoxError> {
+        self.ensure_archive()?;
+        let label = format!("{} :: {filename}", self.out.display());
+        let base_stem = Path::new(filename)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.send(|seq| Item::WebtoonChunk {
+            seq,
+            label,
+            image,
+            base_stem,
+            unpadded_h: opts.unpadded_h,
+        })
+    }
+
+    fn queue_passthrough(
+        &mut self,
+        bytes: Vec<u8>,
+        decoded_name: &str,
+        is_dir: bool,
+    ) -> Result<(), webtoon::BoxError> {
+        self.ensure_archive()?;
+        let name = decoded_name.to_string();
+        self.send(|seq| Item::Raw {
+            seq,
+            name,
+            bytes,
+            is_dir,
+        })
+    }
+
+    fn queue_progress(&mut self) -> Result<(), webtoon::BoxError> {
+        self.send(|seq| Item::ArchiveProgress { seq })
+    }
+
+    fn queue_group_end(&mut self) -> Result<(), webtoon::BoxError> {
+        self.send(|seq| Item::WebtoonGroupEnd { seq })
+    }
+
+    fn decode_name(&self, name: &str) -> String {
+        name.to_string()
     }
 }
 
@@ -324,8 +749,13 @@ fn plan(input: &Input, out: &Output, report: bool) -> Vec<(PathBuf, PathBuf, boo
     }
 }
 
-fn walk(inputs: &[Planned], out: &Output, format_ext: &str, tx: SyncSender<Item>) {
-    let mut w = Walker { tx, seq: 0, out };
+fn walk(inputs: &[Planned], out: &Output, job: &Job, format_ext: &str, tx: SyncSender<Item>) {
+    let mut w = Walker {
+        tx,
+        seq: 0,
+        out,
+        job,
+    };
     for p in inputs {
         let alive = if p.is_archive { w.archive(&p.src, &p.dest, format_ext) } else { w.image(&p.src, &p.dest, p.folder) };
         if !alive {
@@ -359,7 +789,17 @@ fn prepare_stage(item: Item, job: &Job, resizer: &mut Resizer) -> Stage {
             let (bytes, keep, path) = match src {
                 Src::Path(p) => match std::fs::read(&p) {
                     Ok(b) => (b, false, Some(p)),
-                    Err(e) => return Stage::Done { seq, done: Done::Failed { label, dest, err: e.to_string(), original: None } },
+                    Err(e) => {
+                        return Stage::Done {
+                            seq,
+                            done: Done::Failed {
+                                label,
+                                dest,
+                                err: e.to_string(),
+                                original: None,
+                            },
+                        };
+                    }
                 },
                 Src::Bytes(b) => (b, true, None),
             };
@@ -369,27 +809,137 @@ fn prepare_stage(item: Item, job: &Job, resizer: &mut Resizer) -> Stage {
                 return Stage::Done { seq, done: Done::Animated { label, dest, bytes, kind } };
             }
             match catch(|| process::prepare(&bytes, job, &label, resizer)) {
-                Ok(work) => Stage::Work { seq, label, dest, work, original: keep.then_some(bytes) },
-                Err(err) => Stage::Done { seq, done: Done::Failed { label, dest, err, original: keep.then_some(bytes) } },
+                Ok(work) => Stage::Work {
+                    seq,
+                    label,
+                    dest,
+                    work,
+                    original: keep.then_some(bytes),
+                    webtoon: None,
+                },
+                Err(err) => Stage::Done {
+                    seq,
+                    done: Done::Failed {
+                        label,
+                        dest,
+                        err,
+                        original: keep.then_some(bytes),
+                    },
+                },
             }
         }
-        Item::Raw { seq, name, bytes, is_dir } => Stage::Done { seq, done: Done::Raw { name, bytes, is_dir } },
-        Item::BeginArchive { seq, out, entries } => Stage::Done { seq, done: Done::BeginArchive { out, entries } },
-        Item::EndArchive { seq } => Stage::Done { seq, done: Done::EndArchive },
+        Item::WebtoonChunk {
+            seq,
+            label,
+            image,
+            base_stem,
+            unpadded_h,
+        } => {
+            let meta = WebtoonMeta {
+                original_width: image.width as u32,
+                padded_height: image.height as u32,
+                unpadded_h,
+                base_stem,
+            };
+            let out = Out {
+                w: image.width as u32,
+                h: image.height as u32,
+                channels: image.channels as u8,
+                pixels: image.data,
+            };
+            let result = catch(|| {
+                let bytes = encode::encode(&out, Format::Png, 100, None, true)?;
+                process::prepare_webtoon(&bytes, job, &label, resizer)
+            });
+            match result {
+                Ok(work) => Stage::Work {
+                    seq,
+                    label,
+                    dest: Dest::Entry {
+                        name: String::new(),
+                        source: String::new(),
+                    },
+                    work,
+                    original: None,
+                    webtoon: Some(meta),
+                },
+                Err(err) => Stage::Done {
+                    seq,
+                    done: Done::WebtoonFailed { label, err },
+                },
+            }
+        }
+        Item::ArchiveProgress { seq } => Stage::Done {
+            seq,
+            done: Done::ArchiveProgress,
+        },
+        Item::WebtoonGroupEnd { seq } => Stage::Done {
+            seq,
+            done: Done::WebtoonGroupEnd,
+        },
+        Item::Raw {
+            seq,
+            name,
+            bytes,
+            is_dir,
+        } => Stage::Done {
+            seq,
+            done: Done::Raw {
+                name,
+                bytes,
+                is_dir,
+            },
+        },
+        Item::BeginArchive { seq, out, entries } => Stage::Done {
+            seq,
+            done: Done::BeginArchive { out, entries },
+        },
+        Item::EndArchive { seq } => Stage::Done {
+            seq,
+            done: Done::EndArchive,
+        },
     }
 }
 
 fn infer_stage(stage: Stage, up: &mut Option<Upscaler>, up_err: &Option<String>, allow_pth_models: bool) -> Stage {
     match stage {
-        Stage::Work { seq, label, dest, work, original } => {
+        Stage::Work {
+            seq,
+            label,
+            dest,
+            work,
+            original,
+            webtoon,
+        } => {
             let res = match (needs_model(&work), up.as_mut()) {
                 (false, _) => Ok(work),
                 (true, Some(up)) => catch(|| process::infer(work, up, allow_pth_models)),
                 (true, None) => Err(up_err.clone().unwrap_or_else(|| "no upscaling backend".into())),
             };
             match res {
-                Ok(work) => Stage::Work { seq, label, dest, work, original },
-                Err(err) => Stage::Done { seq, done: Done::Failed { label, dest, err, original } },
+                Ok(work) => Stage::Work {
+                    seq,
+                    label,
+                    dest,
+                    work,
+                    original,
+                    webtoon,
+                },
+                Err(err) => match webtoon {
+                    Some(_) => Stage::Done {
+                        seq,
+                        done: Done::WebtoonFailed { label, err },
+                    },
+                    None => Stage::Done {
+                        seq,
+                        done: Done::Failed {
+                            label,
+                            dest,
+                            err,
+                            original,
+                        },
+                    },
+                },
             }
         }
         done => done,
@@ -398,7 +948,43 @@ fn infer_stage(stage: Stage, up: &mut Option<Upscaler>, up_err: &Option<String>,
 
 fn finish_stage(stage: Stage, job: &Job, resizer: &mut Resizer) -> (u64, Done) {
     match stage {
-        Stage::Work { seq, label, dest, work, original } => match catch(|| process::finish(work, job, &label, resizer)) {
+        Stage::Work {
+            seq,
+            label,
+            work,
+            webtoon: Some(meta),
+            ..
+        } => {
+            match catch(|| {
+                process::finish_webtoon(
+                    work,
+                    job,
+                    &label,
+                    resizer,
+                    meta.original_width,
+                    meta.padded_height,
+                    meta.unpadded_h,
+                )
+            }) {
+                Ok(image) => (
+                    seq,
+                    Done::WebtoonPiece {
+                        label,
+                        image,
+                        base_stem: meta.base_stem,
+                    },
+                ),
+                Err(err) => (seq, Done::WebtoonFailed { label, err }),
+            }
+        }
+        Stage::Work {
+            seq,
+            label,
+            dest,
+            work,
+            original,
+            webtoon: None,
+        } => match catch(|| process::finish(work, job, &label, resizer)) {
             Ok(bytes) => (seq, Done::Write { dest, bytes }),
             Err(err) => (seq, Done::Failed { label, dest, err, original }),
         },
@@ -505,14 +1091,97 @@ impl ArchiveOut {
 
 struct Sink {
     archive: Option<ArchiveOut>,
+    webtoon_slicer: Option<webtoon::WebtoonSlicer<u8>>,
+    webtoon_slice_height: usize,
+    format: Format,
+    quality: u8,
+    distance: Option<f32>,
+    lossless: bool,
 }
 
 impl Sink {
+    fn new(job: &Job) -> Self {
+        let webtoon_slice_height = match job.target {
+            Target::Height(height) | Target::Fit(_, height) if height > 0 => height as usize,
+            _ => webtoon::DEFAULT_SLICE_HEIGHT,
+        };
+        Self {
+            archive: None,
+            webtoon_slicer: None,
+            webtoon_slice_height,
+            format: job.format,
+            quality: job.quality,
+            distance: job.distance,
+            lossless: job.lossless,
+        }
+    }
+
     fn file_done(folder: bool) {
         if folder {
             progress::folder_image_done();
         } else {
             progress::image_done();
+        }
+    }
+
+    fn write_webtoon_page(&mut self, image: Image<u8>, stem: &str) {
+        let name = format!("{stem}.{}", self.format.ext());
+        let out = Out {
+            w: image.width as u32,
+            h: image.height as u32,
+            channels: image.channels as u8,
+            pixels: image.data,
+        };
+        match encode::encode_webtoon(
+            &out,
+            self.format,
+            self.quality,
+            self.distance,
+            self.lossless,
+        ) {
+            Ok(bytes) => {
+                if let Some(archive) = &mut self.archive
+                    && let Err(err) = archive.add(&name, &bytes, false)
+                {
+                    progress::error(&name, &err);
+                }
+            }
+            Err(err) => progress::error(&name, &err),
+        }
+    }
+
+    fn push_webtoon(&mut self, image: Out, base_stem: &str) {
+        let image = match Image::new(
+            image.w as usize,
+            image.h as usize,
+            image.channels as usize,
+            image.pixels,
+        ) {
+            Ok(image) => image,
+            Err(err) => {
+                progress::error(base_stem, &err);
+                return;
+            }
+        };
+        let slicer = self
+            .webtoon_slicer
+            .get_or_insert_with(|| webtoon::WebtoonSlicer::new(self.webtoon_slice_height));
+        slicer.set_base_stem_once(base_stem);
+        match slicer.push(image) {
+            Ok(pages) => {
+                for (page, stem) in pages {
+                    self.write_webtoon_page(page, &stem);
+                }
+            }
+            Err(err) => progress::error(base_stem, &err.to_string()),
+        }
+    }
+
+    fn flush_webtoon(&mut self) {
+        if let Some(slicer) = &mut self.webtoon_slicer
+            && let Some((page, stem)) = slicer.flush()
+        {
+            self.write_webtoon_page(page, &stem);
         }
     }
 
@@ -533,7 +1202,22 @@ impl Sink {
                 }
                 progress::archive_entry_done();
             }
-            Done::Raw { name, bytes, is_dir } => {
+            Done::WebtoonPiece {
+                label,
+                image,
+                base_stem,
+            } => {
+                self.push_webtoon(image, &base_stem);
+                progress::log(&format!("webtoon chunk ready: {label}"));
+            }
+            Done::WebtoonGroupEnd => self.flush_webtoon(),
+            Done::ArchiveProgress => progress::archive_entry_done(),
+            Done::WebtoonFailed { label, err } => progress::error(&label, &err),
+            Done::Raw {
+                name,
+                bytes,
+                is_dir,
+            } => {
                 if let Some(a) = &mut self.archive {
                     let r = if is_dir { a.add_dir(&name) } else { a.add(&name, &bytes, true) };
                     if let Err(e) = r {
@@ -543,6 +1227,7 @@ impl Sink {
                 progress::archive_entry_done();
             }
             Done::BeginArchive { out, entries } => {
+                self.webtoon_slicer = None;
                 match ArchiveOut::start(&out) {
                     Ok(a) => self.archive = Some(a),
                     Err(e) => progress::error(&out.display().to_string(), &e),
@@ -550,6 +1235,7 @@ impl Sink {
                 progress::archive_start(entries);
             }
             Done::EndArchive => {
+                self.flush_webtoon();
                 if let Some(a) = self.archive.take() {
                     let out = a.out.clone();
                     match a.finish() {
@@ -710,7 +1396,9 @@ pub fn run(
     let (done_tx, done_rx) = sync_channel::<(u64, Done)>(n * 2);
 
     let j = job.clone();
-    let mut handles = workers(n, item_rx, prep_tx, move |item, r| prepare_stage(item, &j, r));
+    let mut handles = workers(n, item_rx, prep_tx, move |item, r| {
+        prepare_stage(item, &j, r)
+    });
 
     let prep_rx = Arc::new(Mutex::new(prep_rx));
     pause.set_threads(upscalers.len());
@@ -747,7 +1435,11 @@ pub fn run(
                     }
                 }
                 if let Stage::Work { .. } = &stage {
-                    let before = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1))).unwrap_or(0);
+                    let before = left
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                            Some(v.saturating_sub(1))
+                        })
+                        .unwrap_or(0);
                     if let Some(u) = up.as_mut() {
                         // this GPU's share, this page included
                         u.set_pages_left(before.div_ceil(gpus as u64));
@@ -762,12 +1454,15 @@ pub fn run(
     drop(infer_tx);
 
     let j = job.clone();
-    handles.extend(workers(n, infer_rx, done_tx, move |stage, r| finish_stage(stage, &j, r)));
+    handles.extend(workers(n, infer_rx, done_tx, move |stage, r| {
+        finish_stage(stage, &j, r)
+    }));
 
-    let walker = thread::spawn(move || walk(&planned, &output, &format_ext, item_tx));
+    let walk_job = job.clone();
+    let walker = thread::spawn(move || walk(&planned, &output, &walk_job, &format_ext, item_tx));
 
     // Write results in input order.
-    let mut sink = Sink { archive: None };
+    let mut sink = Sink::new(&job);
     let mut pending: BTreeMap<u64, Done> = BTreeMap::new();
     let mut next = 1u64;
     for (seq, done) in done_rx {
@@ -793,6 +1488,7 @@ fn needs_model(work: &Work) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webtoon::WebtoonHooks;
 
     #[test]
     fn workers_are_half_the_threads_up_to_8_and_four_per_inference_thread() {
@@ -839,7 +1535,13 @@ mod tests {
         let raw = inputs.iter().map(|&(src, dir, a)| (PathBuf::from(src), PathBuf::from("out").join(dir), a, true)).collect();
         assign(raw, &out, "webp", false)
             .into_iter()
-            .map(|p| p.dest.strip_prefix("out").unwrap().to_string_lossy().replace('\\', "/"))
+            .map(|p| {
+                p.dest
+                    .strip_prefix("out")
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect()
     }
 
@@ -891,8 +1593,28 @@ mod tests {
         // one frame is a still, and goes through the pipeline as before
         let still = [&TWO_FRAME_GIF[..34], b";"].concat();
         assert_eq!(animation(&still), None);
-        let item = Item::Image { seq: 1, label: "still".into(), src: Src::Bytes(still), dest: Dest::Entry { name: "s.webp".into(), source: "s.gif".into() } };
-        assert!(matches!(prepare_stage(item, &job(), &mut Resizer::new()), Stage::Work { .. }));
+        let item = Item::Image {
+            seq: 1,
+            label: "still".into(),
+            src: Src::Bytes(still),
+            dest: Dest::Entry {
+                name: "s.webp".into(),
+                source: "s.gif".into(),
+            },
+        };
+        assert!(matches!(
+            prepare_stage(item, &job(), &mut Resizer::new()),
+            Stage::Work { .. }
+        ));
+    }
+
+    #[test]
+    fn webtoon_preflight_falls_back_for_animated_entries() {
+        let (tx, _rx) = sync_channel(1);
+        let job = job();
+        let mut hooks = PipelineWebtoon::new(&tx, 0, PathBuf::new(), 0, &job);
+
+        assert!(hooks.read_dimensions(TWO_FRAME_GIF).is_err());
     }
 
     #[test]
@@ -946,5 +1668,106 @@ mod tests {
         // a renamed output that lands on another input's name
         let n = names("%filename%", &[("in/a-png.png", "", false), ("in/a.png", "", false), ("in/a.jpg", "", false)]);
         assert_eq!(n, ["a-png.webp", "a-png-2.webp", "a-jpg.webp"]);
+    }
+
+    #[test]
+    fn tagged_cbz_upscales_the_stacked_strip_before_saving_pages() {
+        use crate::settings::{Chain, Format, Target};
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!("mangajanai-webtoon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("Series (webtoon).cbz");
+        let output_dir = dir.join("out");
+        std::fs::create_dir_all(&output_dir).unwrap();
+
+        let wide_page = encode::encode(
+            &Out {
+                w: 4,
+                h: 4,
+                channels: 1,
+                pixels: vec![80; 16],
+            },
+            Format::Png,
+            100,
+            None,
+            true,
+        )
+        .unwrap();
+        let narrow_page = encode::encode(
+            &Out {
+                w: 2,
+                h: 4,
+                channels: 1,
+                pixels: vec![100; 8],
+            },
+            Format::Png,
+            100,
+            None,
+            true,
+        )
+        .unwrap();
+        let file = std::fs::File::create(&input).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        for (name, page) in [
+            ("001.png", &wide_page),
+            ("002.png", &wide_page),
+            ("003.png", &narrow_page),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(page).unwrap();
+        }
+        zip.start_file("ComicInfo.xml", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"<ComicInfo/>").unwrap();
+        zip.finish().unwrap();
+
+        let job = Job {
+            chains: vec![Chain {
+                is_grayscale: true,
+                is_color: true,
+                model_file_path: "No Model".into(),
+                ..Chain::default()
+            }],
+            threshold: 12,
+            target: Target::Width(4),
+            format: Format::Png,
+            quality: 100,
+            distance: None,
+            lossless: true,
+        };
+        run(
+            vec![Input::File(input.clone())],
+            Output {
+                dir: output_dir.clone(),
+                filename: "%filename%-mangajanai".into(),
+                overwrite: true,
+                keep_since: None,
+            },
+            job,
+            vec![Box::new(|| {
+                Err("the no-model test must not open an upscaler".into())
+            })],
+            Pause::new(),
+            Some(2),
+            false,
+        );
+
+        let output = output_dir.join("Series (webtoon)-mangajanai.cbz");
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+        for (name, expected_size) in [("001.png", (4, 8)), ("002.png", (4, 8))] {
+            let mut image = archive.by_name(name).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut image, &mut bytes).unwrap();
+            let decoded = yosh_image::decode::decode(&bytes).unwrap();
+            assert_eq!((decoded.w, decoded.h), expected_size);
+        }
+        let raw = archive.by_name("ComicInfo.xml").unwrap();
+        assert_eq!(raw.size(), 12);
+
+        std::fs::remove_file(output).unwrap();
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_dir(output_dir).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

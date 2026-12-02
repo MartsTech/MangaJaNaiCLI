@@ -1528,6 +1528,7 @@ dependencies = [
  "png",
  "pollster",
  "ravif",
+ "regex",
  "serde",
  "serde_json",
  "sevenz-rust2",

@@ -58,6 +58,26 @@ fn describe(c: &Chain) -> String {
 /// Decode, detect gray, pick the chain, and apply its pre-upscale steps. A gray page handled by a
 /// chain becomes one luma channel (plus alpha if it has any); an opaque color page drops alpha.
 pub fn prepare(bytes: &[u8], job: &Job, name: &str, resizer: &mut Resizer) -> Result<Work, String> {
+    prepare_inner(bytes, job, name, resizer, true)
+}
+
+/// Prepare a pre-spliced webtoon chunk without adding ordinary smart-padding.
+pub fn prepare_webtoon(
+    bytes: &[u8],
+    job: &Job,
+    name: &str,
+    resizer: &mut Resizer,
+) -> Result<Work, String> {
+    prepare_inner(bytes, job, name, resizer, false)
+}
+
+fn prepare_inner(
+    bytes: &[u8],
+    job: &Job,
+    name: &str,
+    resizer: &mut Resizer,
+    smart_pad: bool,
+) -> Result<Work, String> {
     let img = decode::decode(bytes)?;
     let (w, h) = (img.w, img.h);
     let stored_gray = img.channels == 1;
@@ -98,11 +118,44 @@ pub fn prepare(bytes: &[u8], job: &Job, name: &str, resizer: &mut Resizer) -> Re
     };
     let (mut cw, mut ch) = (w, h);
 
+    if smart_pad && let Some(c) = &chain {
+        let target_width = match job.target {
+            Target::Width(width) | Target::Fit(width, _) => width as usize,
+            _ => 0,
+        };
+        let current_target_scale = chain::required_scale(job.target, (w, h));
+        let chain_def = crate::smart_padding::ChainDef {
+            resize_factor_before_upscale: c.resize_factor_before_upscale,
+            model_file_path: Some(c.model_file_path.clone()),
+        };
+        let d_pre = crate::smart_padding::get_pre_downscale_divisor(Some(&chain_def));
+        let native_scale = crate::smart_padding::get_native_scale(Some(&c.model_file_path), false);
+        let d_post = crate::smart_padding::get_post_downscale_divisor(
+            native_scale,
+            w as usize,
+            d_pre,
+            target_width,
+            Some(current_target_scale),
+        );
+        let padded = crate::smart_padding::add_smart_padding(
+            crate::smart_padding::Image::new(cw as usize, ch as usize, channels as usize, pixels)?,
+            d_pre,
+            d_post,
+            native_scale,
+            false,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        cw = padded.width as u32;
+        ch = padded.height as u32;
+        pixels = padded.data;
+    }
+
     if let Some(c) = &chain {
-        if let Some((tw, th)) = chain::pre_resize(c, (w, h)) {
+        if let Some((tw, th)) = chain::pre_resize(c, (cw, ch)) {
             // Lanczos, not the Dot Gain resize the final step uses for gray pages: the MangaJaNai
             // models are trained on this kind of downscale, so they do better with it.
-            pixels = resize::lanczos(&pixels, channels, (w, h), (tw, th), resizer)?;
+            pixels = resize::lanczos(&pixels, channels, (cw, ch), (tw, th), resizer)?;
             (cw, ch) = (tw, th);
         }
         if c.auto_adjust_levels && channels <= 2 {
@@ -183,36 +236,30 @@ impl ModelUpscaler for Upscaler {
     ) -> Result<(Vec<u8>, u32), String> {
         let alpha = request.channels == 2 || request.channels == 4;
         match (runtime, alpha) {
-            (ModelRuntime::Reline, true) => {
-                self.upscale_reline_with_alpha(
-                    request.path,
-                    request.tile,
-                    request.w,
-                    request.h,
-                    request.channels,
-                    request.pixels,
-                )
-            }
-            (ModelRuntime::Reline, false) => {
-                self.upscale_reline(
-                    request.path,
-                    request.tile,
-                    request.w,
-                    request.h,
-                    request.channels,
-                    request.pixels,
-                )
-            }
-            (ModelRuntime::Libaji, true) => {
-                self.upscale_with_alpha(
-                    request.path,
-                    request.tile,
-                    request.w,
-                    request.h,
-                    request.channels,
-                    request.pixels,
-                )
-            }
+            (ModelRuntime::Reline, true) => self.upscale_reline_with_alpha(
+                request.path,
+                request.tile,
+                request.w,
+                request.h,
+                request.channels,
+                request.pixels,
+            ),
+            (ModelRuntime::Reline, false) => self.upscale_reline(
+                request.path,
+                request.tile,
+                request.w,
+                request.h,
+                request.channels,
+                request.pixels,
+            ),
+            (ModelRuntime::Libaji, true) => self.upscale_with_alpha(
+                request.path,
+                request.tile,
+                request.w,
+                request.h,
+                request.channels,
+                request.pixels,
+            ),
             (ModelRuntime::Libaji, false) => self.upscale(
                 request.path,
                 request.tile,
@@ -239,7 +286,9 @@ fn infer_with<U: ModelUpscaler>(
     up: &mut U,
     allow_pth_models: bool,
 ) -> Result<Work, String> {
-    let Some(c) = &work.chain else { return Ok(work) };
+    let Some(c) = &work.chain else {
+        return Ok(work);
+    };
     let model = c.model_file_path.trim();
     if model.is_empty() || model == "No Model" {
         return Ok(work);
@@ -292,10 +341,61 @@ fn fit_within((w, h): (u32, u32), max: Option<u32>) -> Option<(u32, u32)> {
 /// resize (screentone-safe), color through Lanczos3; alpha always through Lanczos3. An image larger
 /// than the format can store is shrunk to fit it.
 pub fn finish(work: Work, job: &Job, name: &str, resizer: &mut Resizer) -> Result<Vec<u8>, String> {
-    let Work { w, h, channels, mut pixels, base, .. } = work;
+    let out = finish_output(work, job, name, resizer, None)?;
+    encode::encode(&out, job.format, job.quality, job.distance, job.lossless)
+}
+
+/// Resize and crop one spliced webtoon chunk, leaving its pixels for the ordered
+/// output sink to stack and slice before encoding.
+pub fn finish_webtoon(
+    work: Work,
+    job: &Job,
+    name: &str,
+    resizer: &mut Resizer,
+    original_width: u32,
+    padded_height: u32,
+    unpadded_height: usize,
+) -> Result<Out, String> {
+    finish_output(
+        work,
+        job,
+        name,
+        resizer,
+        Some((original_width, padded_height, unpadded_height)),
+    )
+}
+
+fn finish_output(
+    work: Work,
+    job: &Job,
+    name: &str,
+    resizer: &mut Resizer,
+    webtoon: Option<(u32, u32, usize)>,
+) -> Result<Out, String> {
+    let Work {
+        w,
+        h,
+        channels,
+        mut pixels,
+        base,
+        ..
+    } = work;
     let (mut fw, mut fh) = (w, h);
     // the 8x limit goes by the size the final size is measured from (the pre-resized size, if any)
-    let wanted = chain::final_size(chain::limit(job.target, base), base, (w, h));
+    let webtoon_width = match job.target {
+        Target::Width(width) | Target::Fit(width, _) => Some(width),
+        _ => None,
+    };
+    let wanted = match (webtoon, webtoon_width) {
+        (Some((original_width, original_height, _)), Some(width))
+            if width > 0 && original_width > 0 =>
+        {
+            let height =
+                (original_height as f64 * (width as f64 / original_width as f64)).ceil() as u32;
+            Some((width, height.max(1)))
+        }
+        _ => chain::final_size(chain::limit(job.target, base), base, (w, h)),
+    };
     let size = wanted.unwrap_or((w, h));
     let fitted = fit_within(size, job.format.max_side());
     if let Some((tw, th)) = fitted {
@@ -321,7 +421,34 @@ pub fn finish(work: Work, job: &Job, name: &str, resizer: &mut Resizer) -> Resul
         };
         (fw, fh) = (tw, th);
     }
-    encode::encode(&Out { w: fw, h: fh, channels, pixels }, job.format, job.quality, job.distance, job.lossless)
+    if let Some((original_width, padded_height, unpadded_height)) = webtoon {
+        let crop = crate::webtoon::compute_crop_bottom_out(
+            original_width as usize,
+            padded_height as usize,
+            unpadded_height,
+            fw as usize,
+        );
+        let image =
+            crate::smart_padding::Image::new(fw as usize, fh as usize, channels as usize, pixels)?;
+        let image = if crop > 0 {
+            image.crop_bottom(crop)
+        } else {
+            image
+        };
+        let image = image.force_3c();
+        return Ok(Out {
+            w: image.width as u32,
+            h: image.height as u32,
+            channels: image.channels as u8,
+            pixels: image.data,
+        });
+    }
+    Ok(Out {
+        w: fw,
+        h: fh,
+        channels,
+        pixels,
+    })
 }
 
 #[cfg(test)]

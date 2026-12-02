@@ -31,6 +31,8 @@ jxl = ["dep:jpegxl-rs"]
 default = ["jxl"]
 
 [dependencies]
+# The webtoon CBZ path uses regex for opt-in name matching.
+regex = "1"
 # yosh's imaging core (decoders, archives, resizing, the libaji bindings), pinned to a commit of
 # the-database/yosh. Bump `rev` to take its changes; its decode/resize output is kept bit-identical.
 yosh-image = { git = "https://github.com/the-database/yosh", rev = "1c4e80e5f15548c49da5426da0556a02fda10c03", features = ["aji"] }

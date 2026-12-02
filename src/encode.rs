@@ -13,11 +13,40 @@ pub struct Out {
 
 /// `distance` is JPEG XL's own setting (libjxl's Butteraugli distance, cjxl's `-d`); it replaces
 /// `quality` for jxl when set, and the other formats ignore it.
-pub fn encode(img: &Out, format: Format, quality: u8, distance: Option<f32>, lossless: bool) -> Result<Vec<u8>, String> {
+pub fn encode(
+    img: &Out,
+    format: Format,
+    quality: u8,
+    distance: Option<f32>,
+    lossless: bool,
+) -> Result<Vec<u8>, String> {
+    encode_inner(img, format, quality, distance, lossless, false)
+}
+
+/// Encode a re-sliced webtoon page with the sharper WebP chroma conversion used by the
+/// Python pipeline. Other output formats use their ordinary encoder settings.
+pub fn encode_webtoon(
+    img: &Out,
+    format: Format,
+    quality: u8,
+    distance: Option<f32>,
+    lossless: bool,
+) -> Result<Vec<u8>, String> {
+    encode_inner(img, format, quality, distance, lossless, true)
+}
+
+fn encode_inner(
+    img: &Out,
+    format: Format,
+    quality: u8,
+    distance: Option<f32>,
+    lossless: bool,
+    webtoon: bool,
+) -> Result<Vec<u8>, String> {
     match format {
         Format::Png => png(img),
         Format::Jpeg => jpeg(img, quality),
-        Format::Webp => webp(img, quality, lossless),
+        Format::Webp => webp(img, quality, lossless, webtoon),
         Format::Avif => avif(img, quality),
         #[cfg(feature = "jxl")]
         Format::Jxl => jxl(img, quality, distance, lossless),
@@ -83,7 +112,7 @@ fn jpeg(img: &Out, quality: u8) -> Result<Vec<u8>, String> {
 const WEBP_MAX: u32 = 16383;
 
 /// `finish` shrinks images to fit; this is the backstop.
-fn webp(img: &Out, quality: u8, lossless: bool) -> Result<Vec<u8>, String> {
+fn webp(img: &Out, quality: u8, lossless: bool, webtoon: bool) -> Result<Vec<u8>, String> {
     if img.w > WEBP_MAX || img.h > WEBP_MAX {
         return Err(format!("webp: {}x{} is larger than WebP allows ({WEBP_MAX})", img.w, img.h));
     }
@@ -95,7 +124,20 @@ fn webp(img: &Out, quality: u8, lossless: bool) -> Result<Vec<u8>, String> {
     };
     // encode_simple, not encode/encode_lossless (the same settings), which panic on an error
     let quality = if lossless { 75.0 } else { quality as f32 };
-    let mem = enc.encode_simple(lossless, quality).map_err(|e| format!("webp: {e:?}"))?;
+    let sharp_yuv = crate::webtoon::webtoon_webp_args(webtoon, lossless).smart_subsample;
+    let mem = if sharp_yuv {
+        let mut config =
+            webp::WebPConfig::new().map_err(|_| "webp: could not initialize encoder settings")?;
+        config.lossless = 0;
+        config.alpha_compression = 1;
+        config.quality = quality;
+        config.use_sharp_yuv = 1;
+        enc.encode_advanced(&config)
+            .map_err(|e| format!("webp: {e:?}"))?
+    } else {
+        enc.encode_simple(lossless, quality)
+            .map_err(|e| format!("webp: {e:?}"))?
+    };
     Ok(mem.to_vec())
 }
 
@@ -245,8 +287,18 @@ mod tests {
             let i = img(ch);
             let d = yosh_image::decode::decode(&encode(&i, Format::Jxl, 80, None, true).unwrap()).unwrap();
             assert_eq!(d.channels, 4);
-            let opaque = |p: &[u8]| if ch == 4 { p.to_vec() } else { vec![p[0], p[1], p[2], 255] };
-            let want: Vec<u8> = i.pixels.chunks_exact(ch as usize).flat_map(opaque).collect();
+            let opaque = |p: &[u8]| {
+                if ch == 4 {
+                    p.to_vec()
+                } else {
+                    vec![p[0], p[1], p[2], 255]
+                }
+            };
+            let want: Vec<u8> = i
+                .pixels
+                .chunks_exact(ch as usize)
+                .flat_map(opaque)
+                .collect();
             assert_eq!(d.pixels, want, "{ch} channels");
         }
     }
